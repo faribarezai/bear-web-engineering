@@ -606,7 +606,23 @@ upstream call for 50 parallel cold requests; /metrics shows hits and misses.
 **Theory**: Cache-aside versus read-through, TTL versus event-based invalidation, and the cache stampede problem.
 When would you move the cache to Redis, and what changes with several API instances?
 
+### Server-Side Caching Theory
 
+- **Cache-Aside vs. Read-Through:**
+  - *Cache-Aside:* The application checks the cache first; on a miss, it fetches from the DB/upstream itself, populates the cache, and returns the result.
+  - *Read-Through:* The application only talks to the cache layer, which automatically loads missing entries from the underlying data source on a miss.
+
+- **TTL vs. Event-Based Invalidation:**
+  - *TTL (Time-To-Live):* Entries expire automatically after a fixed duration (e.g., 60s) — simple and prevents stale data forever, but allows brief staleness until expiry.
+  - *Event-Based Invalidation:* Cache entries are cleared immediately on data mutations (e.g., `POST /bears/refresh` or `db:seed`), guaranteeing immediate consistency when all write paths trigger invalidation.
+
+- **Cache Stampede (Thundering Herd):**
+  - When a hot cache key expires or starts cold under high concurrency, many parallel requests miss simultaneously and flood the DB/upstream with identical queries.
+  - *Mitigation (Request Coalescing / Single-Flight):* Concurrent misses for the same key await the same in-flight `Promise`, resulting in **1** upstream call instead of *N*.
+
+- **When to Move to Redis & Multi-Instance Behavior:**
+  - An in-process cache works great for a **single API instance** (zero network latency).
+  - With **multiple API instances**, each process has isolated memory (lower hit rates, duplicate upstream fetches, and inconsistent invalidation across nodes). Moving to **Redis** provides a shared distributed cache and centralized invalidation across all instances, at the cost of network roundtrips, serialization, and distributed locking.
 
 
 ### Task 3: Live comments with Server-Sent Events

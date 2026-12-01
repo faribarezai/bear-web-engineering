@@ -9,6 +9,7 @@ import type {
 export interface BearRepository {
   findAll: () => Promise<Bear[]>;
   findById: (id: string) => Promise<Bear | undefined>;
+  upsertMany: (item: Bear[]) => Promise<void>;
 }
 
 export interface CommentRepository {

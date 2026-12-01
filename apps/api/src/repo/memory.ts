@@ -29,6 +29,12 @@ export class InMemoryBearRepository implements BearRepository {
   async findById(id: string): Promise<Bear | undefined> {
     return this.bears.get(id);
   }
+
+  async upsertMany(items: Bear[]): Promise<void> {
+    for (const bear of items) {
+      this.bears.set(bear.id, bear);
+    }
+  }
 }
 
 export class InMemoryCommentRepository implements CommentRepository {

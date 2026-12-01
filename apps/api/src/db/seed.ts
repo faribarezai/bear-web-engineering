@@ -1,6 +1,6 @@
 import argon2 from 'argon2';
 import { sql } from 'drizzle-orm';
-import { db, pool } from '../db.js';
+import { db, env, pool } from '../db.js';
 import { bears, users } from './schema.js';
 import { getNormalizedBears } from '../wikipedia.js';
 
@@ -48,6 +48,17 @@ await db
   });
 
 await pool.end();
+
+// Notify running API instance (if up) so in-process cache is invalidated immediately
+try {
+  await fetch(`http://127.0.0.1:${env.PORT}/bears/cache/invalidate`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(1500),
+  });
+} catch {
+  // API server is not running during offline seed; no action needed
+}
+
 console.log(
   `Seeded ${fetchedBears.length} bears and moderator (mod@example.com).`
 );

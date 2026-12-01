@@ -37,6 +37,7 @@ import {
   RegisterUserSchema,
   UserSchema,
   type User,
+  type Bear,
 } from './schema.js';
 import {
   BadRequestError,
@@ -45,6 +46,7 @@ import {
   ProblemError,
   ServiceUnavailableError,
   UnauthorizedError,
+  ForbiddenError,
   type ValidationIssue,
 } from './errors.js';
 import type {
@@ -53,6 +55,12 @@ import type {
   SessionRepository,
   UserRepository,
 } from './repo/types.js';
+import { TtlLruCache } from './server-cache.js';
+import {
+  getNormalizedBears,
+  getWikipediaCacheStats,
+  invalidateWikipediaCache,
+} from './wikipedia.js';
 
 const SESSION_COOKIE_NAME = 'sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -107,6 +115,10 @@ export type AppInstance = FastifyInstance<
 >;
 
 export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
+  // in-process caches 60 sec
+  const bearListCache = new TtlLruCache<string, Bear[]>(64, 60_000);
+  const bearByIdCache = new TtlLruCache<string, Bear | null>(64, 60_000);
+
   const allowedOrigins = (deps.corsOrigins ?? 'http://localhost:5173')
     .split(',')
     .map((origin) => origin.trim())
@@ -411,7 +423,10 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       },
     },
     async (request, reply) => {
-      const bears = await app.bearRepo.findAll();
+      const bears = await bearListCache.getOrLoad(
+        'bears:all',
+        async () => await app.bearRepo.findAll()
+      ); // app.bearRepo.findAll();
       return await sendWithETag(
         request,
         reply,
@@ -436,7 +451,10 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       },
     },
     async (request, reply) => {
-      const bear = await app.bearRepo.findById(request.params.id);
+      const bear = await bearByIdCache.getOrLoad(
+        `bear:${request.params.id}`,
+        async () => (await app.bearRepo.findById(request.params.id)) ?? null
+      );
 
       if (bear === undefined) {
         throw new NotFoundError(
@@ -539,6 +557,107 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
         .code(201)
         .header('Location', `/api/comments/${comment.id}`)
         .send(comment);
+    }
+  );
+
+  app.post(
+    '/bears/refresh',
+    {
+      schema: {
+        summary: 'Refresh bears from Wikipedia and invalidate server caches',
+        tags: ['Bears'],
+        response: {
+          200: z.object({ refreshed: z.number().int().nonnegative() }),
+          401: ProblemDetailsSchema,
+          403: ProblemDetailsSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const user = requireAuth(request.currentUser);
+      if (user.role !== 'moderator') {
+        throw new ForbiddenError('Only moderators can refresh bear data.');
+      }
+
+      invalidateWikipediaCache();
+      const freshBears = await getNormalizedBears();
+      await app.bearRepo.upsertMany(freshBears);
+
+      bearListCache.invalidateAll();
+      bearByIdCache.invalidateAll();
+
+      void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+      return { refreshed: freshBears.length };
+    }
+  );
+
+  app.post(
+    '/bears/cache/invalidate',
+    {
+      schema: {
+        summary:
+          'Invalidate in-process bear and upstream caches (used by seed)',
+        tags: ['System'],
+        response: {
+          204: z.null().describe('Cache invalidated'),
+        },
+      },
+    },
+    async (_request, reply) => {
+      invalidateWikipediaCache();
+      bearListCache.invalidateAll();
+      bearByIdCache.invalidateAll();
+      void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+      return await reply.code(204).send(null);
+    }
+  );
+
+  app.get(
+    '/metrics',
+    {
+      schema: {
+        summary: 'Server-side cache hit, miss, and upstream call counters',
+        tags: ['System'],
+        response: {
+          200: z.object({
+            bears: z.object({
+              hits: z.number(),
+              misses: z.number(),
+              upstreamCalls: z.number(),
+              invalidations: z.number(),
+              size: z.number(),
+              maxSize: z.number(),
+              ttlMs: z.number(),
+            }),
+            bearById: z.object({
+              hits: z.number(),
+              misses: z.number(),
+              upstreamCalls: z.number(),
+              invalidations: z.number(),
+              size: z.number(),
+              maxSize: z.number(),
+              ttlMs: z.number(),
+            }),
+            wikipedia: z.object({
+              hits: z.number(),
+              misses: z.number(),
+              upstreamCalls: z.number(),
+              invalidations: z.number(),
+              size: z.number(),
+              maxSize: z.number(),
+              ttlMs: z.number(),
+            }),
+          }),
+        },
+      },
+    },
+    async (_request, reply) => {
+      void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+      return {
+        bears: bearListCache.getStats(),
+        bearById: bearByIdCache.getStats(),
+        wikipedia: getWikipediaCacheStats(),
+      };
     }
   );
 

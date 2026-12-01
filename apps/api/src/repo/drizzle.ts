@@ -1,4 +1,4 @@
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type * as dbSchema from '../db/schema.js';
 import { bears, comments, users, sessions } from '../db/schema.js';
@@ -53,6 +53,33 @@ export class DrizzleBearRepository implements BearRepository {
       .where(eq(bears.id, id));
 
     return bear;
+  }
+
+  async upsertMany(items: Bear[]): Promise<void> {
+    if (items.length === 0) return;
+
+    await this.db
+      .insert(bears)
+      .values(
+        items.map((bear) => ({
+          id: bear.id,
+          name: bear.name,
+          binomial: bear.binomial,
+          imageUrl: bear.image,
+          range: bear.range,
+          fetchedAt: new Date(),
+        }))
+      )
+      .onConflictDoUpdate({
+        target: bears.id,
+        set: {
+          name: sql`excluded.name`,
+          binomial: sql`excluded.binomial`,
+          imageUrl: sql`excluded.image_url`,
+          range: sql`excluded.range`,
+          fetchedAt: sql`excluded.fetched_at`,
+        },
+      });
   }
 }
 

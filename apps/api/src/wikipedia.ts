@@ -1,6 +1,7 @@
 import { parseBearRows } from './parser.js';
 import { BearsResponseSchema, slugifyBinomial, type Bear } from './schema.js';
 import { UpstreamError } from './errors.js';
+import { TtlLruCache, type CacheStats } from './server-cache.js';
 
 const WIKI_API_BASE =
   process.env.WIKI_API_BASE ?? 'https://en.wikipedia.org/w/api.php';
@@ -8,6 +9,16 @@ const USER_AGENT =
   'WebEngWildlifeApp/1.0 (University Web Engineering Project; contact@example.org)';
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS ?? 8000);
 const PAGE_TITLE = 'List_of_ursids';
+
+const wikipediaCache = new TtlLruCache<string, Bear[]>(16, 10 * 60 * 1000);
+
+export function getWikipediaCacheStats(): CacheStats {
+  return wikipediaCache.getStats();
+}
+
+export function invalidateWikipediaCache(): void {
+  wikipediaCache.invalidateAll();
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -144,7 +155,7 @@ async function fetchImageUrl(fileName: string): Promise<string | null> {
   return page.imageinfo[0].url;
 }
 
-export async function getNormalizedBears(): Promise<Bear[]> {
+async function fetchNormalizedBearsFromUpstream(): Promise<Bear[]> {
   const wikitext = await fetchWikitext(PAGE_TITLE);
   const rows = parseBearRows(wikitext);
 
@@ -180,4 +191,11 @@ export async function getNormalizedBears(): Promise<Bear[]> {
   }
 
   return parsed.data;
+}
+
+export async function getNormalizedBears(): Promise<Bear[]> {
+  return await wikipediaCache.getOrLoad(
+    `wikipedia:${PAGE_TITLE}`,
+    fetchNormalizedBearsFromUpstream
+  );
 }
