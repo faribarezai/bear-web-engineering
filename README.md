@@ -499,6 +499,130 @@ DELETE; the UI matches.
 vulnerability is (OWASP A01 Broken Access Control) and why hiding a button in the client is not a security control.
 
 
+## Playground 7: Server Performance Caching, Realtime Jobs
+
+### Task 1: HTTP caching with ETags
+- GET /api/bears and GET /api/bears/:id: a Cache-Control policy (e.g. public, max-age=60, stalewhile-revalidate=300) and an ETag
+- Answer If-None-Match with 304 and an empty body
+- Comments and everything behind a login: private, no-store, or no-cache with validation, as
+appropriate
+- Check the behaviour in the browser's network tab and with curl
+
+**Done**: a repeated request to /api/bears with If-None-Match returns 304; a data change produces a new
+ETag; authenticated responses are never stored by a shared cache.
+
+#### Local Testing (HTTP Caching & ETags)
+
+**1. Public bears (`200 OK` + `ETag` & `Cache-Control`)**
+curl.exe -i http://localhost:3000/bears
+
+Expected output:
+HTTP/1.1 200 OK
+cache-control: public, max-age=60, stale-while-revalidate=300
+etag: "<hash>"
+content-type: application/json; charset=utf-8
+
+[{"id":"u-americanus","name":"American black bear", ...}]
+
+---
+
+**2. Conditional request (`If-None-Match` -> `304 Not Modified`)**
+curl.exe --% -i -H "If-None-Match: \"<etag-from-step-1>\"" http://localhost:3000/bears
+
+Expected output:
+HTTP/1.1 304 Not Modified
+cache-control: public, max-age=60, stale-while-revalidate=300
+etag: "<hash>"
+
+---
+
+**3. Private comments (`private, no-cache` + `ETag`)**
+curl.exe -i http://localhost:3000/bears/u-arctos/comments
+
+Expected output:
+HTTP/1.1 200 OK
+cache-control: private, no-cache
+etag: "<hash>"
+content-type: application/json; charset=utf-8
+
+[...]
+
+---
+
+**4. Authenticated user endpoint (`private, no-store`)**
+curl.exe -i -b cookies.txt http://localhost:3000/auth/me
+
+Expected output:
+HTTP/1.1 200 OK
+cache-control: private, no-store
+vary: Cookie
+content-type: application/json; charset=utf-8
+
+{"id":"...","email":"alice@example.com","role":"user","createdAt":"..."}
+
+
+
+### HTTP Caching Theory
+
+#### 1. Freshness vs. Validation
+- **Freshness (`max-age=60`):** Solange eine gecachte Antwort innerhalb ihrer Lebensdauer (`max-age`) liegt, gilt sie als *fresh*. Der Browser liefert sie direkt aus dem lokalen Cache aus, ohne überhaupt eine Netzwerkverbindung zum Server aufzubauen (`200 from disk/memory cache`).
+- **Validation (`ETag` + `If-None-Match`):** Sobald die Lebensdauer abgelaufen ist (*stale*) oder `no-cache` gesetzt wurde, prüft der Browser per Conditional Request (`If-None-Match: "<etag>"`), ob sich die Ressource geändert hat. Ist der Inhalt unverändert, antwortet der Server mit **`304 Not Modified`** (ohne Body, spart Bandbreite) und setzt den Freshness-Timer zurück. Hat sich der Inhalt geändert, sendet der Server **`200 OK`** mit den neuen Daten und einem neuen `ETag`.
+
+#### 2. Private vs. Public Caches
+- **`public`:** Die Antwort darf sowohl im lokalen Browser-Cache (*private cache*) als auch in gemeinsamen Zwischenspeichern (*shared caches* wie CDNs oder Reverse Proxies) abgelegt und an andere Nutzer ausgeliefert werden (geeignet für öffentliche Daten wie `/api/bears`).
+- **`private`:** Die Antwort ist für einen einzelnen Nutzer bestimmt. Sie darf nur im lokalen Browser dieses Nutzers gespeichert werden, **niemals** in einem Shared Cache oder CDN (Pflicht für nutzerspezifische oder eingeloggte Ansichten).
+
+#### 3. `no-store` vs. `no-cache`
+- **`no-store`:** Absolutes Speicherverbot. Weder der Browser noch ein Proxy darf die Anfrage oder Antwort jemals auf Disk oder im RAM ablegen (eingesetzt für sensible Auth-Endpunkte wie `/api/auth/me`).
+- **`no-cache`:** Die Antwort *darf* im Cache gespeichert werden, muss aber **vor jeder Wiederverwendung beim Server revalidiert** werden (`If-None-Match` -> `304` oder `200`). Trotz des Namens bedeutet es also „immer erst revalidieren“, nicht „nicht speichern“ (eingesetzt für dynamische Daten wie `/api/bears/:id/comments`).
+
+#### 4. Wofür ist der `Vary`-Header?
+- `Vary` teilt Caches mit, welche Request-Header (zusätzlich zur URL) darüber entscheiden, ob eine gecachte Antwort für einen eingehenden Request gültig ist.
+- Beispiel: `Vary: Cookie` bei `/api/auth/me` stellt sicher, dass ein Cache niemals die Antwort von Nutzer A an Nutzer B ausliefert, weil unterschiedliche Session-Cookies vorliegen. `Vary: Origin` sorgt bei CORS dafür, dass Responses für unterschiedliche Origins getrennt gehalten werden.
+
+#### 5. Mapping: PWA Client-Side Strategies -> HTTP Server Headers
+| PWA Client-Side Strategy | Passender HTTP-Server-Header | Einsatz in unserer App |
+| :--- | :--- | :--- |
+| **Cache-First** | `Cache-Control: public, max-age=31536000, immutable` | Statische Vite-Build-Assets (JS/CSS mit Content-Hash im Dateinamen) |
+| **Stale-While-Revalidate** | `Cache-Control: public, max-age=60, stale-while-revalidate=300` + `ETag` | Öffentliche Bären-Stammdaten (`GET /api/bears`, `GET /api/bears/:id`) |
+| **Network-First / Revalidate** | `Cache-Control: private, no-cache` + `ETag` | Dynamische Kommentarlisten (`GET /api/bears/:id/comments`) |
+| **Network-Only** | `Cache-Control: private, no-store` + `Vary: Cookie` | Authentifizierung & Session-Status (`POST /api/auth/*`, `GET /api/auth/me`) |
+
+
+**Theory**: Freshness versus validation, private versus public caches, no-store versus no-cache, and what Vary is for. Map
+the client-side strategies from the PWA unit to server headers.
+
+
+### Task 2: Server-side cache for the upstream
+- An in-process cache (TTL and maximum size, e.g. lru-cache) in front of the Wikipedia fetch and
+the bear list query (cache-aside)
+- Request coalescing: 50 concurrent cold requests cause exactly one upstream call
+- Invalidate when the seed or a refresh changes the bears; hit and miss counters at /metrics
+- Measure GET /api/bears with autocannon before and after; numbers into the README
+
+**Done**: the README shows requests per second and p99 latency before and after; a counter proves one
+upstream call for 50 parallel cold requests; /metrics shows hits and misses.
+
+**Theory**: Cache-aside versus read-through, TTL versus event-based invalidation, and the cache stampede problem.
+When would you move the cache to Redis, and what changes with several API instances?
+
+
+
+
+### Task 3: Live comments with Server-Sent Events
+- GET /api/bears/:id/comments/stream (text/event-stream) pushes comment.created and
+comment.deleted from an in-process event bus
+- Event ids, a heartbeat every 15 seconds, and Last-Event-ID support: a reconnecting client receives
+what it missed
+- The React app subscribes with EventSource and updates the list without reloading
+
+**Done**: a comment posted in one browser window appears in a second window within a second; after an
+API restart the second window reconnects and catches up.
+
+**Theory**: Compare polling, long polling, SSE and WebSockets and justify SSE for this case. What does ordering per
+entity mean, how does the server deal with a slow consumer, and why does the in-process bus stop working with two
+API instances?
+
 
 
 <p>© 2026 Leon Freudenthaler (Hochschule Campus Wien). All rights reversed.</p>

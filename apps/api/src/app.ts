@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { assertCanDeleteComment, requireAuth } from './authz.js';
+import { sendWithETag } from './cache.js';
 import {
   BearIdParamsSchema,
   BearSchema,
@@ -57,8 +58,13 @@ const SESSION_COOKIE_NAME = 'sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const isProduction = process.env.NODE_ENV === 'production';
 
+const PUBLIC_BEARS_CACHE_CONTROL =
+    'public, max-age=60, stale-while-revalidate=300';
+const PRIVATE_COMMENTS_CACHE_CONTROL = 'private, no-cache';
+const NO_STORE_CACHE_CONTROL = 'private, no-store';
+
 const pkg = JSON.parse(
-  readFileSync(new URL('../package.json', import.meta.url), 'utf-8')
+    readFileSync(new URL('../package.json', import.meta.url), 'utf-8')
 ) as { version: string };
 
 interface ProblemDetails {
@@ -93,18 +99,18 @@ declare module 'fastify' {
 }
 
 export type AppInstance = FastifyInstance<
-  RawServerDefault,
-  RawRequestDefaultExpression,
-  RawReplyDefaultExpression,
-  FastifyBaseLogger,
-  ZodTypeProvider
+    RawServerDefault,
+    RawRequestDefaultExpression,
+    RawReplyDefaultExpression,
+    FastifyBaseLogger,
+    ZodTypeProvider
 >;
 
 export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
   const allowedOrigins = (deps.corsOrigins ?? 'http://localhost:5173')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter((origin) => origin.length > 0);
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter((origin) => origin.length > 0);
 
   const app = Fastify({
     logger: true,
@@ -168,8 +174,8 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
     },
     credentials: true,
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-request-id'],
-    exposedHeaders: ['Location', 'x-request-id'],
+    allowedHeaders: ['Content-Type', 'x-request-id', 'If-None-Match'],
+    exposedHeaders: ['Location', 'x-request-id', 'ETag', 'Cache-Control'],
   });
 
   // 2. OpenAPI 3.1 aus Zod-Schemas generieren
@@ -179,7 +185,7 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       info: {
         title: 'Wildlife & Ursids API',
         description:
-          'BFF for Wikipedia bear species and RESTful comments API with RFC 9457 Problem Details.',
+            'BFF for Wikipedia bear species and RESTful comments API with RFC 9457 Problem Details.',
         version: pkg.version,
       },
       servers: [
@@ -195,9 +201,19 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
     routePrefix: '/docs',
   });
 
-  // x-request-id in jeden Response-Header schreiben
+  // x-request-id und Sicherheits-Cache-Default in Responses setzen
   app.addHook('onSend', async (request, reply, payload) => {
     void reply.header('x-request-id', request.id);
+
+    // Authentifizierte oder mutierende Requests niemals in Shared Caches speichern
+    if (
+        request.currentUser !== undefined &&
+        !reply.hasHeader('Cache-Control')
+    ) {
+      void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+      void reply.header('Vary', 'Cookie');
+    }
+
     return payload;
   });
 
@@ -224,17 +240,17 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       };
 
       return await reply
-        .code(error.status)
-        .type('application/problem+json')
-        .send(problem);
+          .code(error.status)
+          .type('application/problem+json')
+          .send(problem);
     }
 
     // 2. Zod-Validierungsfehler aus Fastify-Schema -> 400 mit errors-Array
     if (hasZodFastifySchemaValidationErrors(error)) {
       const issues: ValidationIssue[] = error.validation.map((issue) => {
         const cleanPath = issue.instancePath
-          .replace(/^\//, '')
-          .replace(/\//g, '.');
+            .replace(/^\//, '')
+            .replace(/\//g, '.');
         return {
           field: cleanPath.length > 0 ? cleanPath : 'body',
           message: issue.message ?? 'Invalid input.',
@@ -254,22 +270,22 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       };
 
       return await reply
-        .code(400)
-        .type('application/problem+json')
-        .send(problem);
+          .code(400)
+          .type('application/problem+json')
+          .send(problem);
     }
 
     // 3. Fastify JSON-Parsing / Media-Type Fehler -> 400
     const fastifyErr = error as { statusCode?: number; message?: string };
     if (
-      typeof fastifyErr.statusCode === 'number' &&
-      fastifyErr.statusCode >= 400 &&
-      fastifyErr.statusCode < 500
+        typeof fastifyErr.statusCode === 'number' &&
+        fastifyErr.statusCode >= 400 &&
+        fastifyErr.statusCode < 500
     ) {
       const detail =
-        fastifyErr.statusCode === 415
-          ? 'Content-Type must be application/json.'
-          : 'Malformed JSON request body.';
+          fastifyErr.statusCode === 415
+              ? 'Content-Type must be application/json.'
+              : 'Malformed JSON request body.';
 
       request.log.warn({ err: error }, detail);
 
@@ -284,9 +300,9 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       };
 
       return await reply
-        .code(400)
-        .type('application/problem+json')
-        .send(problem);
+          .code(400)
+          .type('application/problem+json')
+          .send(problem);
     }
 
     // 4. Unerwartete Fehler -> 500 ohne Stacktrace oder Interna
@@ -302,9 +318,9 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
     };
 
     return await reply
-      .code(500)
-      .type('application/problem+json')
-      .send(internalProblem);
+        .code(500)
+        .type('application/problem+json')
+        .send(internalProblem);
   });
 
   app.setNotFoundHandler(async (request, reply) => {
@@ -326,344 +342,376 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
   // --- Routen mit OpenAPI-Schemas (nur über Repository-Interfaces!) ---
 
   app.get(
-    '/health',
-    {
-      schema: {
-        summary: 'Liveness check',
-        tags: ['System'],
-        response: {
-          200: HealthResponseSchema,
+      '/health',
+      {
+        schema: {
+          summary: 'Liveness check',
+          tags: ['System'],
+          response: {
+            200: HealthResponseSchema,
+          },
         },
       },
-    },
-    async () => ({
-      status: 'ok',
-      version: pkg.version,
-      uptime: process.uptime(),
-    })
+      async () => ({
+        status: 'ok',
+        version: pkg.version,
+        uptime: process.uptime(),
+      })
   );
 
   app.get(
-    '/health/ready',
-    {
-      schema: {
-        summary: 'Readiness check (verifies database connection)',
-        tags: ['System'],
-        response: {
-          200: z.object({ status: z.literal('ready') }),
-          503: ProblemDetailsSchema,
+      '/health/ready',
+      {
+        schema: {
+          summary: 'Readiness check (verifies database connection)',
+          tags: ['System'],
+          response: {
+            200: z.object({ status: z.literal('ready') }),
+            503: ProblemDetailsSchema,
+          },
         },
       },
-    },
-    async () => {
-      const ready = await deps.checkReady();
-      if (!ready) {
-        throw new ServiceUnavailableError('Database is not reachable.');
+      async () => {
+        const ready = await deps.checkReady();
+        if (!ready) {
+          throw new ServiceUnavailableError('Database is not reachable.');
+        }
+        return { status: 'ready' as const };
       }
-      return { status: 'ready' as const };
-    }
   );
 
   app.get(
-    '/debug/boom',
-    {
-      schema: {
-        summary: 'Provoke an internal server error (500 demo)',
-        tags: ['System'],
-        response: {
-          500: ProblemDetailsSchema,
+      '/debug/boom',
+      {
+        schema: {
+          summary: 'Provoke an internal server error (500 demo)',
+          tags: ['System'],
+          response: {
+            500: ProblemDetailsSchema,
+          },
         },
       },
-    },
-    async () => {
-      throw new Error(
-        'SECRET_DB_PASSWORD=supersecret; internal crash at line 42'
-      );
-    }
-  );
-
-  app.get(
-    '/bears',
-    {
-      schema: {
-        summary: 'List all bears',
-        tags: ['Bears'],
-        response: {
-          200: BearsResponseSchema,
-        },
-      },
-    },
-    async () => {
-      return await app.bearRepo.findAll();
-    }
-  );
-
-  app.get(
-    '/bears/:id',
-    {
-      schema: {
-        summary: 'Get a single bear by slug ID',
-        tags: ['Bears'],
-        params: BearIdParamsSchema,
-        response: {
-          200: BearSchema,
-          404: ProblemDetailsSchema,
-        },
-      },
-    },
-    async (request) => {
-      const bear = await app.bearRepo.findById(request.params.id);
-
-      if (bear === undefined) {
-        throw new NotFoundError(
-          `Bear with id '${request.params.id}' not found.`
+      async () => {
+        throw new Error(
+            'SECRET_DB_PASSWORD=supersecret; internal crash at line 42'
         );
       }
-
-      return bear;
-    }
   );
 
   app.get(
-    '/bears/:id/comments',
-    {
-      schema: {
-        summary: 'List all comments for a bear',
-        tags: ['Comments'],
-        params: BearIdParamsSchema,
-        response: {
-          200: CommentsResponseSchema,
-          404: ProblemDetailsSchema,
+      '/bears',
+      {
+        schema: {
+          summary: 'List all bears',
+          tags: ['Bears'],
+          response: {
+            200: BearsResponseSchema,
+            304: z.null().describe('Not Modified'),
+          },
         },
       },
-    },
-    async (request) => {
-      const bear = await app.bearRepo.findById(request.params.id);
-
-      if (bear === undefined) {
-        throw new NotFoundError(
-          `Bear with id '${request.params.id}' not found.`
+      async (request, reply) => {
+        const bears = await app.bearRepo.findAll();
+        return await sendWithETag(
+            request,
+            reply,
+            bears,
+            PUBLIC_BEARS_CACHE_CONTROL
         );
       }
+  );
 
-      return await app.commentRepo.findByBearId(request.params.id);
-    }
+  app.get(
+      '/bears/:id',
+      {
+        schema: {
+          summary: 'Get a single bear by slug ID',
+          tags: ['Bears'],
+          params: BearIdParamsSchema,
+          response: {
+            200: BearSchema,
+            304: z.null().describe('Not Modified'),
+            404: ProblemDetailsSchema,
+          },
+        },
+      },
+      async (request, reply) => {
+        const bear = await app.bearRepo.findById(request.params.id);
+
+        if (bear === undefined) {
+          throw new NotFoundError(
+              `Bear with id '${request.params.id}' not found.`
+          );
+        }
+
+        return await sendWithETag(
+            request,
+            reply,
+            bear,
+            PUBLIC_BEARS_CACHE_CONTROL
+        );
+      }
+  );
+
+  app.get(
+      '/bears/:id/comments',
+      {
+        schema: {
+          summary: 'List all comments for a bear',
+          tags: ['Comments'],
+          params: BearIdParamsSchema,
+          response: {
+            200: CommentsResponseSchema,
+            304: z.null().describe('Not Modified'),
+            404: ProblemDetailsSchema,
+          },
+        },
+      },
+      async (request, reply) => {
+        const bear = await app.bearRepo.findById(request.params.id);
+
+        if (bear === undefined) {
+          throw new NotFoundError(
+              `Bear with id '${request.params.id}' not found.`
+          );
+        }
+
+        const comments = await app.commentRepo.findByBearId(request.params.id);
+        return await sendWithETag(
+            request,
+            reply,
+            comments,
+            PRIVATE_COMMENTS_CACHE_CONTROL
+        );
+      }
   );
 
   app.post(
-    '/bears/:id/comments',
-    {
-      schema: {
-        summary: 'Create a new comment for a bear',
-        tags: ['Comments'],
-        params: BearIdParamsSchema,
-        body: CreateCommentSchema,
-        response: {
-          201: CommentSchema,
-          400: ProblemDetailsSchema,
-          401: ProblemDetailsSchema,
-          404: ProblemDetailsSchema,
+      '/bears/:id/comments',
+      {
+        schema: {
+          summary: 'Create a new comment for a bear',
+          tags: ['Comments'],
+          params: BearIdParamsSchema,
+          body: CreateCommentSchema,
+          response: {
+            201: CommentSchema,
+            400: ProblemDetailsSchema,
+            401: ProblemDetailsSchema,
+            404: ProblemDetailsSchema,
+          },
         },
       },
-    },
-    async (request, reply) => {
-      const user = requireAuth(request.currentUser);
+      async (request, reply) => {
+        const user = requireAuth(request.currentUser);
 
-      const parsedBody = CreateCommentSchema.safeParse(request.body);
-      if (!parsedBody.success) {
-        const issues: ValidationIssue[] = parsedBody.error.issues.map(
-          (issue) => {
-            const path = issue.path.join('.');
-            return {
-              field: path.length > 0 ? path : 'body',
-              message: issue.message,
-            };
-          }
+        const parsedBody = CreateCommentSchema.safeParse(request.body);
+        if (!parsedBody.success) {
+          const issues: ValidationIssue[] = parsedBody.error.issues.map(
+              (issue) => {
+                const path = issue.path.join('.');
+                return {
+                  field: path.length > 0 ? path : 'body',
+                  message: issue.message,
+                };
+              }
+          );
+          throw new BadRequestError('Invalid comment input.', issues);
+        }
+
+        const bear = await app.bearRepo.findById(request.params.id);
+
+        if (bear === undefined) {
+          throw new NotFoundError(
+              `Bear with id '${request.params.id}' not found.`
+          );
+        }
+
+        const comment = await app.commentRepo.create(
+            request.params.id,
+            parsedBody.data,
+            user.id
         );
-        throw new BadRequestError('Invalid comment input.', issues);
+
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+
+        return await reply
+            .code(201)
+            .header('Location', `/api/comments/${comment.id}`)
+            .send(comment);
       }
+  );
 
-      const bear = await app.bearRepo.findById(request.params.id);
+  app.post(
+      '/auth/register',
+      {
+        schema: {
+          summary: 'Register a new user account',
+          tags: ['Auth'],
+          body: RegisterUserSchema,
+          response: {
+            201: UserSchema,
+            400: ProblemDetailsSchema,
+            409: ProblemDetailsSchema,
+          },
+        },
+      },
+      async (request, reply) => {
+        const { email, password } = request.body;
 
-      if (bear === undefined) {
-        throw new NotFoundError(
-          `Bear with id '${request.params.id}' not found.`
+        const existing = await app.userRepo.findByEmail(email);
+        if (existing !== undefined) {
+          throw new ConflictError(`A user with email '${email}' already exists.`);
+        }
+
+        const passwordHash = await argon2.hash(password, {
+          type: argon2.argon2id,
+        });
+
+        const user = await app.userRepo.create({
+          email,
+          passwordHash,
+        });
+
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+
+        return await reply
+            .code(201)
+            .header('Location', `/api/users/${user.id}`)
+            .send(user);
+      }
+  );
+
+  app.post(
+      '/auth/login',
+      {
+        schema: {
+          summary: 'Log in with email and password',
+          tags: ['Auth'],
+          body: LoginUserSchema,
+          response: {
+            200: UserSchema,
+            400: ProblemDetailsSchema,
+            401: ProblemDetailsSchema,
+          },
+        },
+      },
+      async (request, reply) => {
+        const { email, password } = request.body;
+
+        const userRecord = await app.userRepo.findByEmail(email);
+        if (userRecord === undefined) {
+          throw new UnauthorizedError('Invalid email or password.');
+        }
+
+        const validPassword = await argon2.verify(
+            userRecord.passwordHash,
+            password
         );
+        if (!validPassword) {
+          throw new UnauthorizedError('Invalid email or password.');
+        }
+
+        const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+        const session = await app.sessionRepo.create(userRecord.id, expiresAt);
+
+        void reply.setCookie(SESSION_COOKIE_NAME, session.id, {
+          httpOnly: true,
+          secure: isProduction,
+          sameSite: 'lax',
+          path: '/',
+          expires: expiresAt,
+        });
+
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+
+        const { passwordHash: _ignored, ...publicUser } = userRecord;
+        return await reply.code(200).send(publicUser);
       }
-
-      const comment = await app.commentRepo.create(
-        request.params.id,
-        parsedBody.data,
-        user.id
-      );
-
-      return await reply
-        .code(201)
-        .header('Location', `/api/comments/${comment.id}`)
-        .send(comment);
-    }
   );
 
   app.post(
-    '/auth/register',
-    {
-      schema: {
-        summary: 'Register a new user account',
-        tags: ['Auth'],
-        body: RegisterUserSchema,
-        response: {
-          201: UserSchema,
-          400: ProblemDetailsSchema,
-          409: ProblemDetailsSchema,
+      '/auth/logout',
+      {
+        schema: {
+          summary: 'Log out and invalidate current session',
+          tags: ['Auth'],
+          response: {
+            204: z.null().describe('Logged out'),
+          },
         },
       },
-    },
-    async (request, reply) => {
-      const { email, password } = request.body;
+      async (request, reply) => {
+        const sessionId = request.cookies[SESSION_COOKIE_NAME];
+        if (typeof sessionId === 'string' && sessionId.length > 0) {
+          await app.sessionRepo.deleteById(sessionId);
+        }
 
-      const existing = await app.userRepo.findByEmail(email);
-      if (existing !== undefined) {
-        throw new ConflictError(`A user with email '${email}' already exists.`);
+        void reply.clearCookie(SESSION_COOKIE_NAME, {
+          httpOnly: true,
+          secure: isProduction,
+          sameSite: 'lax',
+          path: '/',
+        });
+
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+
+        return await reply.code(204).send(null);
       }
-
-      const passwordHash = await argon2.hash(password, {
-        type: argon2.argon2id,
-      });
-
-      const user = await app.userRepo.create({
-        email,
-        passwordHash,
-      });
-
-      return await reply
-        .code(201)
-        .header('Location', `/api/users/${user.id}`)
-        .send(user);
-    }
-  );
-
-  app.post(
-    '/auth/login',
-    {
-      schema: {
-        summary: 'Log in with email and password',
-        tags: ['Auth'],
-        body: LoginUserSchema,
-        response: {
-          200: UserSchema,
-          400: ProblemDetailsSchema,
-          401: ProblemDetailsSchema,
-        },
-      },
-    },
-    async (request, reply) => {
-      const { email, password } = request.body;
-
-      const userRecord = await app.userRepo.findByEmail(email);
-      if (userRecord === undefined) {
-        throw new UnauthorizedError('Invalid email or password.');
-      }
-
-      const validPassword = await argon2.verify(
-        userRecord.passwordHash,
-        password
-      );
-      if (!validPassword) {
-        throw new UnauthorizedError('Invalid email or password.');
-      }
-
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
-      const session = await app.sessionRepo.create(userRecord.id, expiresAt);
-
-      void reply.setCookie(SESSION_COOKIE_NAME, session.id, {
-        httpOnly: true,
-        secure: isProduction,
-        sameSite: 'lax',
-        path: '/',
-        expires: expiresAt,
-      });
-
-      const { passwordHash: _ignored, ...publicUser } = userRecord;
-      return await reply.code(200).send(publicUser);
-    }
-  );
-
-  app.post(
-    '/auth/logout',
-    {
-      schema: {
-        summary: 'Log out and invalidate current session',
-        tags: ['Auth'],
-        response: {
-          204: z.null().describe('Logged out'),
-        },
-      },
-    },
-    async (request, reply) => {
-      const sessionId = request.cookies[SESSION_COOKIE_NAME];
-      if (typeof sessionId === 'string' && sessionId.length > 0) {
-        await app.sessionRepo.deleteById(sessionId);
-      }
-
-      void reply.clearCookie(SESSION_COOKIE_NAME, {
-        httpOnly: true,
-        secure: isProduction,
-        sameSite: 'lax',
-        path: '/',
-      });
-
-      return await reply.code(204).send(null);
-    }
   );
 
   app.get(
-    '/auth/me',
-    {
-      schema: {
-        summary: 'Get currently authenticated user',
-        tags: ['Auth'],
-        response: {
-          200: UserSchema,
-          401: ProblemDetailsSchema,
+      '/auth/me',
+      {
+        schema: {
+          summary: 'Get currently authenticated user',
+          tags: ['Auth'],
+          response: {
+            200: UserSchema,
+            401: ProblemDetailsSchema,
+          },
         },
       },
-    },
-    async (request) => {
-      if (request.currentUser === undefined) {
-        throw new UnauthorizedError('Authentication required.');
+      async (request, reply) => {
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+        void reply.header('Vary', 'Cookie');
+
+        if (request.currentUser === undefined) {
+          throw new UnauthorizedError('Authentication required.');
+        }
+        return request.currentUser;
       }
-      return request.currentUser;
-    }
   );
 
   app.delete(
-    '/comments/:commentId',
-    {
-      schema: {
-        summary: 'Delete a comment by UUID',
-        tags: ['Comments'],
-        params: CommentIdParamsSchema,
-        response: {
-          204: z.null().describe('Comment deleted'),
-          401: ProblemDetailsSchema,
-          403: ProblemDetailsSchema,
-          404: ProblemDetailsSchema,
+      '/comments/:commentId',
+      {
+        schema: {
+          summary: 'Delete a comment by UUID',
+          tags: ['Comments'],
+          params: CommentIdParamsSchema,
+          response: {
+            204: z.null().describe('Comment deleted'),
+            401: ProblemDetailsSchema,
+            403: ProblemDetailsSchema,
+            404: ProblemDetailsSchema,
+          },
         },
       },
-    },
-    async (request, reply) => {
-      const existing = await app.commentRepo.findById(request.params.commentId);
-      if (existing === undefined) {
-        throw new NotFoundError(
-          `Comment with id '${request.params.commentId}' not found.`
-        );
+      async (request, reply) => {
+        const existing = await app.commentRepo.findById(request.params.commentId);
+        if (existing === undefined) {
+          throw new NotFoundError(
+              `Comment with id '${request.params.commentId}' not found.`
+          );
+        }
+
+        assertCanDeleteComment(request.currentUser, existing);
+
+        await app.commentRepo.deleteById(request.params.commentId);
+        void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
+        return await reply.code(204).send(null);
       }
-
-      assertCanDeleteComment(request.currentUser, existing);
-
-      await app.commentRepo.deleteById(request.params.commentId);
-      return await reply.code(204).send(null);
-    }
   );
 
   return app;
