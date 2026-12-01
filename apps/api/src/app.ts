@@ -6,6 +6,8 @@ import Fastify, {
   type RawServerDefault,
 } from 'fastify';
 
+import { CommentEventBus, type CommentStreamEvent } from './comment-events.js';
+
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import swagger from '@fastify/swagger';
@@ -118,6 +120,7 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
   // in-process caches 60 sec
   const bearListCache = new TtlLruCache<string, Bear[]>(64, 60_000);
   const bearByIdCache = new TtlLruCache<string, Bear | null>(64, 60_000);
+  const commentBus = new CommentEventBus();
 
   const allowedOrigins = (deps.corsOrigins ?? 'http://localhost:5173')
     .split(',')
@@ -186,7 +189,12 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
     },
     credentials: true,
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-request-id', 'If-None-Match'],
+    allowedHeaders: [
+      'Content-Type',
+      'x-request-id',
+      'If-None-Match',
+      'Last-Event-ID',
+    ],
     exposedHeaders: ['Location', 'x-request-id', 'ETag', 'Cache-Control'],
   });
 
@@ -504,6 +512,112 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
     }
   );
 
+  // SSE-Route
+  app.get(
+    '/bears/:id/comments/stream',
+    {
+      schema: {
+        summary:
+          'Stream live comment updates for a bear via Server-Sent Events',
+        tags: ['Comments'],
+        params: BearIdParamsSchema,
+      },
+    },
+    async (request, reply) => {
+      const bearId = request.params.id;
+      const bear = await app.bearRepo.findById(bearId);
+
+      if (bear === undefined) {
+        throw new NotFoundError(`Bear with id '${bearId}' not found.`);
+      }
+
+      const origin = request.headers.origin;
+      if (typeof origin === 'string' && allowedOrigins.includes(origin)) {
+        reply.raw.setHeader('Access-Control-Allow-Origin', origin);
+        reply.raw.setHeader('Access-Control-Allow-Credentials', 'true');
+      }
+
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'x-request-id': request.id,
+      });
+
+      const writeSseFrame = (frame: string): boolean => {
+        if (reply.raw.destroyed || reply.raw.writableEnded) {
+          return false;
+        }
+        // Backpressure guard for slow consumers
+        if (reply.raw.writableNeedDrain) {
+          request.log.warn(
+            { bearId },
+            'Closing SSE connection for slow consumer (backpressure)'
+          );
+          cleanup();
+          reply.raw.end();
+          return false;
+        }
+        reply.raw.write(frame);
+        return true;
+      };
+
+      const sendEvent = (event: CommentStreamEvent): void => {
+        const frame = `id: ${event.id.toString()}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
+        writeSseFrame(frame);
+      };
+
+      const lastEventIdHeader = request.headers['last-event-id'];
+      const rawLastId = Array.isArray(lastEventIdHeader)
+        ? lastEventIdHeader[0]
+        : lastEventIdHeader;
+      const parsedLastId =
+        typeof rawLastId === 'string' && /^\d+$/.test(rawLastId.trim())
+          ? Number.parseInt(rawLastId.trim(), 10)
+          : undefined;
+
+      // Initial comment frame opens stream immediately
+      writeSseFrame(': connected\n\n');
+
+      // Always send current DB snapshot on (re-)connect so clients catch up
+      // reliably even after an API restart when no prior event ID existed
+      const currentComments = await app.commentRepo.findByBearId(bearId);
+      const syncId = commentBus.getLatestEventId();
+      writeSseFrame(
+        `id: ${syncId.toString()}\nevent: comments.sync\ndata: ${JSON.stringify({ comments: currentComments })}\n\n`
+      );
+
+      if (parsedLastId !== undefined) {
+        const replay = commentBus.getReplay(bearId, parsedLastId);
+        if (!replay.needsFullSync) {
+          for (const missedEvent of replay.events) {
+            sendEvent(missedEvent);
+          }
+        }
+      }
+
+      const unsubscribe = commentBus.subscribe(bearId, sendEvent);
+
+      const heartbeatTimer = setInterval(() => {
+        writeSseFrame(': heartbeat\n\n');
+      }, 15_000);
+
+      let cleanedUp = false;
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        clearInterval(heartbeatTimer);
+        unsubscribe();
+      };
+
+      request.raw.on('close', cleanup);
+      request.raw.on('error', cleanup);
+
+      return await reply;
+    }
+  );
+
   app.post(
     '/bears/:id/comments',
     {
@@ -550,6 +664,8 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
         parsedBody.data,
         user.id
       );
+
+      commentBus.publishCreated(request.params.id, comment);
 
       void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
 
@@ -828,6 +944,7 @@ export async function buildApp(deps: AppDependencies): Promise<AppInstance> {
       assertCanDeleteComment(request.currentUser, existing);
 
       await app.commentRepo.deleteById(request.params.commentId);
+      commentBus.publishDeleted(existing.bearId, existing.id);
       void reply.header('Cache-Control', NO_STORE_CACHE_CONTROL);
       return await reply.code(204).send(null);
     }

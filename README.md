@@ -562,7 +562,7 @@ content-type: application/json; charset=utf-8
 
 
 
-### HTTP Caching Theory
+### Theory HTTP Caching
 
 #### 1. Freshness vs. Validation
 - **Freshness (`max-age=60`):** Solange eine gecachte Antwort innerhalb ihrer Lebensdauer (`max-age`) liegt, gilt sie als *fresh*. Der Browser liefert sie direkt aus dem lokalen Cache aus, ohne überhaupt eine Netzwerkverbindung zum Server aufzubauen (`200 from disk/memory cache`).
@@ -606,7 +606,7 @@ upstream call for 50 parallel cold requests; /metrics shows hits and misses.
 **Theory**: Cache-aside versus read-through, TTL versus event-based invalidation, and the cache stampede problem.
 When would you move the cache to Redis, and what changes with several API instances?
 
-### Server-Side Caching Theory
+#### Theory: Server-Side Caching
 
 - **Cache-Aside vs. Read-Through:**
   - *Cache-Aside:* The application checks the cache first; on a miss, it fetches from the DB/upstream itself, populates the cache, and returns the result.
@@ -639,6 +639,22 @@ API restart the second window reconnects and catches up.
 entity mean, how does the server deal with a slow consumer, and why does the in-process bus stop working with two
 API instances?
 
+#### Theory: Live Comments & Server-Sent Events (SSE) 
 
+- **Polling vs. Long Polling vs. SSE vs. WebSockets:**
+  - *Short Polling:* Client sends periodic HTTP requests (e.g., every 3s). Simple, but wastes bandwidth and adds latency.
+  - *Long Polling:* Server holds the request open until new data arrives or a timeout occurs, then the client immediately re-requests. Lower latency than polling, but high connection churn.
+  - *Server-Sent Events (SSE):* One-way persistent HTTP stream (`text/event-stream`) from server to client with built-in browser `EventSource` auto-reconnect and `Last-Event-ID` resumption.
+  - *WebSockets:* Full-duplex bidirectional TCP-like channel over HTTP Upgrade. Ideal for low-latency two-way protocols (games, collaborative cursors), but heavier to scale and lacks native HTTP semantics.
+  - *Why SSE fits here:* Comment updates are strictly **server-to-client** notifications, while mutations already use standard `POST`/`DELETE` REST endpoints with session cookies and CSRF/CORS protections.
+
+- **Ordering per Entity:**
+  - Each event is assigned a monotonically increasing `id` on publish and scoped by `bearId`. Because SSE delivers frames sequentially over a single TCP stream per entity (`GET /api/bears/:id/comments/stream`), clients observe `comment.created` and `comment.deleted` for a bear in exact causal order.
+
+- **Dealing with a Slow Consumer:**
+  - Writing to an unbounded socket buffer for a stalled client causes memory growth. Before writing an SSE frame, the server checks `reply.raw.writableNeedDrain` (backpressure); if the socket buffer is saturated, the server closes the slow stream cleanly so the client can reconnect and catch up later without affecting healthy clients.
+
+- **Why the In-Process Event Bus Stops Working with Two API Instances:**
+  - Each Node.js process has its own isolated RAM. If User A posts a comment handled by **Instance 1**, only clients connected to Instance 1 receive the in-process event — clients streaming from **Instance 2** never see it. Scaling horizontally requires an external pub/sub broker (e.g., **Redis Pub/Sub** or **PostgreSQL `LISTEN/NOTIFY`**) so every instance broadcasts events to its connected SSE clients.
 
 <p>© 2026 Leon Freudenthaler (Hochschule Campus Wien). All rights reversed.</p>

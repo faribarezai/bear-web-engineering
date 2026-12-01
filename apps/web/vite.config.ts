@@ -11,6 +11,8 @@ export default defineConfig({
                 target: process.env.API_URL ?? 'http://localhost:3000',
                 changeOrigin: true,
                 rewrite: (path) => path.replace(/^\/api/, ''),
+                timeout: 0,
+                proxyTimeout: 0,
             },
         },
     },

@@ -12,12 +12,28 @@ interface CurrentUser {
   role: 'user' | 'moderator';
 }
 
+interface CommentCreatedEventData {
+  comment: CommentItem;
+}
+
+interface CommentDeletedEventData {
+  commentId: string;
+  bearId: string;
+}
+
+interface CommentsSyncEventData {
+  comments: CommentItem[];
+}
+
 export const CommentsSection: React.FC<CommentsSectionProps> = ({ bearId }) => {
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [isVisible, setIsVisible] = useState<boolean>(false);
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [streamStatus, setStreamStatus] = useState<
+    'connecting' | 'live' | 'reconnecting'
+  >('connecting');
 
   const [authorName, setAuthorName] = useState<string>('');
   const [commentText, setCommentText] = useState<string>('');
@@ -87,6 +103,65 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({ bearId }) => {
     };
   }, [bearId]);
 
+  useEffect(() => {
+    const streamUrl = `/api/bears/${encodeURIComponent(bearId)}/comments/stream`;
+    const eventSource = new EventSource(streamUrl, { withCredentials: true });
+    setStreamStatus('connecting');
+
+    eventSource.onopen = (): void => {
+      setStreamStatus('live');
+    };
+
+    eventSource.onerror = (): void => {
+      setStreamStatus('reconnecting');
+    };
+
+    const handleCreated = (event: MessageEvent<string>): void => {
+      try {
+        const payload = JSON.parse(event.data) as CommentCreatedEventData;
+        setComments((prev) => {
+          if (prev.some((existing) => existing.id === payload.comment.id)) {
+            return prev;
+          }
+          return [...prev, payload.comment];
+        });
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    const handleDeleted = (event: MessageEvent<string>): void => {
+      try {
+        const payload = JSON.parse(event.data) as CommentDeletedEventData;
+        setComments((prev) =>
+          prev.filter((item) => item.id !== payload.commentId)
+        );
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    const handleSync = (event: MessageEvent<string>): void => {
+      try {
+        const payload = JSON.parse(event.data) as CommentsSyncEventData;
+        setComments(payload.comments);
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    eventSource.addEventListener('comment.created', handleCreated);
+    eventSource.addEventListener('comment.deleted', handleDeleted);
+    eventSource.addEventListener('comments.sync', handleSync);
+
+    return () => {
+      eventSource.removeEventListener('comment.created', handleCreated);
+      eventSource.removeEventListener('comment.deleted', handleDeleted);
+      eventSource.removeEventListener('comments.sync', handleSync);
+      eventSource.close();
+    };
+  }, [bearId]);
+
   const commentCount = comments.length;
 
   const canDelete = (item: CommentItem): boolean => {
@@ -113,7 +188,12 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({ bearId }) => {
 
     try {
       const created = await postComment(bearId, authorName, commentText);
-      setComments((prev) => [...prev, created]);
+      setComments((prev) => {
+        if (prev.some((existing) => existing.id === created.id)) {
+          return prev;
+        }
+        return [...prev, created];
+      });
       setAuthorName('');
       setCommentText('');
     } catch (err: unknown) {
@@ -152,7 +232,12 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({ bearId }) => {
 
       {isVisible && (
         <div className="comment-wrapper">
-          <h2>Add comment</h2>
+          <h2>
+            Add comment{' '}
+            <small style={{ fontSize: '0.8rem', fontWeight: 'normal' }}>
+              ({streamStatus})
+            </small>
+          </h2>
 
           {user === null ? (
             <p>Please log in to post a comment.</p>
